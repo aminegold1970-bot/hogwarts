@@ -110,3 +110,13 @@ Check the wiki https://github.com/OpenHogwarts/hogwarts/wiki/ToDo
 ## Copyright Notice
 -------------
 All trademarks or registered trademarks mentioned are property of their respective owners. Unless identified with the designation "COPY FREE", the contents of this project are copyright reserved by its owners.
+
+## iOS build (this fork)
+
+This fork adds a GitHub Actions pipeline that builds the real Unity game for iOS with GameCI and packages a genuine IPA containing `UnityFramework.framework`:
+
+- Workflow: [`.github/workflows/build-ios.yml`](.github/workflows/build-ios.yml)
+- Build entry point: [`Assets/Editor/OpenHogwartsIOSBuild.cs`](Assets/Editor/OpenHogwartsIOSBuild.cs)
+- Setup: [`docs/ios-build.md`](docs/ios-build.md)
+
+A Unity license secret (`UNITY_LICENSE` or `UNITY_SERIAL` + `UNITY_EMAIL` + `UNITY_PASSWORD`) is required. Without it the workflow fails explicitly rather than publishing a substitute build.
