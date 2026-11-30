@@ -1,0 +1,249 @@
+name: Build OpenHogwarts for iOS
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate Unity project
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Unity project
+        run: |
+          set -euo pipefail
+          grep -q 'm_EditorVersion: 2022\.3' ProjectSettings/ProjectVersion.txt || { echo "::error::Unexpected Unity version"; exit 1; }
+          for f in Assets/Scenes/MainMenu.unity Assets/Scenes/Hogwarts.unity Assets/Editor/OpenHogwartsIOSBuild.cs Packages/manifest.json; do
+            [ -f "$f" ] || { echo "::error::Missing $f"; exit 1; }
+          done
+          python3 -c "import json; json.load(open('Packages/manifest.json'))"
+          echo "OpenHogwarts Unity project validated."
+
+  build-xcode:
+    name: Build Xcode project with Unity
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Require Unity license
+        id: license
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
+        run: |
+          if [ -n "$UNITY_LICENSE" ]; then
+            echo "mode=personal" >> "$GITHUB_OUTPUT"
+            echo "Using Unity Personal license."
+          elif [ -n "$UNITY_SERIAL" ]; then
+            echo "mode=serial" >> "$GITHUB_OUTPUT"
+            echo "Using Unity serial license."
+          else
+            echo "::error::A Unity license is required. Add UNITY_LICENSE (Personal .ulf) or UNITY_SERIAL + UNITY_EMAIL + UNITY_PASSWORD to this fork's Actions secrets. No substitute IPA will be produced."
+            exit 1
+          fi
+
+      - name: Cache Unity Library
+        uses: actions/cache@v4
+        with:
+          path: Library
+          key: Library-iOS-${{ hashFiles('Assets/**', 'Packages/**', 'ProjectSettings/**') }}
+          restore-keys: Library-iOS-
+
+      - name: Build iOS with Unity Personal
+        if: steps.license.outputs.mode == 'personal'
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          targetPlatform: iOS
+          unityVersion: auto
+          buildMethod: OpenHogwarts.Editor.IOSBuild.Build
+          versioning: Semantic
+
+      - name: Build iOS with Unity Pro serial
+        if: steps.license.outputs.mode == 'serial'
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+          UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
+        with:
+          targetPlatform: iOS
+          unityVersion: auto
+          buildMethod: OpenHogwarts.Editor.IOSBuild.Build
+          versioning: Semantic
+
+      - name: Upload Unity-generated Xcode project
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenHogwarts-iOS-Xcode
+          path: build/iOS
+          if-no-files-found: error
+
+  build-unity-ipa:
+    name: Package Unity IPA on macOS
+    needs: build-xcode
+    runs-on: macos-latest
+    steps:
+      - name: Download Xcode project
+        uses: actions/download-artifact@v4
+        with:
+          name: OpenHogwarts-iOS-Xcode
+          path: xcode
+
+      - name: Build unsigned Unity IPA
+        env:
+          DERIVED: ${{ runner.temp }}/hogwarts-derived
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project xcode/Unity-iPhone.xcodeproj \
+            -scheme Unity-iPhone \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "$DERIVED" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            build
+          APP=$(find "$DERIVED" -type d -name '*.app' -print -quit)
+          [ -n "$APP" ] || { echo "::error::Unity produced no .app"; exit 1; }
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          FRAMEWORK=$(find Payload -type d -name 'UnityFramework.framework' -print -quit)
+          [ -n "$FRAMEWORK" ] || { echo "::error::No UnityFramework.framework - not a real Unity build"; exit 1; }
+          echo "Verified: $FRAMEWORK"
+          zip -q -r OpenHogwarts-unity-unsigned.ipa Payload
+          ls -lh OpenHogwarts-unity-unsigned.ipa
+
+      - name: Upload unsigned Unity IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenHogwarts-unity-IPA-unsigned
+          path: OpenHogwarts-unity-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Detect Apple signing secrets
+        id: signing
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          PROFILE: ${{ secrets.APPLE_PROVISIONING_PROFILE }}
+          TEAM: ${{ secrets.APPLE_TEAM_ID }}
+          NAME: ${{ secrets.APPLE_PROFILE_NAME }}
+        run: |
+          if [ -n "$CERT" ] && [ -n "$PROFILE" ] && [ -n "$TEAM" ] && [ -n "$NAME" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Unsigned Unity IPA will be published. Add Apple secrets to also produce a signed IPA."
+          fi
+
+      - name: Import signing material
+        if: steps.signing.outputs.ready == 'true'
+        env:
+          CERT_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          PROFILE_BASE64: ${{ secrets.APPLE_PROVISIONING_PROFILE }}
+          KEYCHAIN_PASSWORD: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/hogwarts.keychain-db"
+          printf '%s' "$CERT_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -P "$CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychain -d user -s "$KEYCHAIN"
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          printf '%s' "$PROFILE_BASE64" | base64 --decode > "$HOME/Library/MobileDevice/Provisioning Profiles/hogwarts.mobileprovision"
+
+      - name: Export signed Unity IPA
+        if: steps.signing.outputs.ready == 'true'
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          PROFILE_NAME: ${{ secrets.APPLE_PROFILE_NAME }}
+          BUNDLE_ID: ${{ secrets.APPLE_BUNDLE_ID || 'com.openhogwarts.hogwarts' }}
+          EXPORT_METHOD: ${{ secrets.IPA_EXPORT_METHOD || 'ad-hoc' }}
+          ARCHIVE: ${{ runner.temp }}/Unity-iPhone.xcarchive
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project xcode/Unity-iPhone.xcodeproj \
+            -scheme Unity-iPhone \
+            -configuration Release \
+            -archivePath "$ARCHIVE" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="Apple Distribution" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME" \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            archive
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>$EXPORT_METHOD</string>
+            <key>teamID</key><string>$TEAM_ID</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>compileBitcode</key><false/>
+            <key>provisioningProfiles</key>
+            <dict><key>$BUNDLE_ID</key><string>$PROFILE_NAME</string></dict>
+          </dict>
+          </plist>
+          EOF
+          EXPORT="$RUNNER_TEMP/export"
+          xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportPath "$EXPORT" -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist"
+          IPA=$(find "$EXPORT" -name '*.ipa' -print -quit)
+          [ -n "$IPA" ] || { echo "::error::No signed .ipa produced"; exit 1; }
+          cp "$IPA" OpenHogwarts-unity-signed.ipa
+          ls -lh OpenHogwarts-unity-signed.ipa
+
+      - name: Upload signed Unity IPA
+        if: steps.signing.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenHogwarts-unity-IPA-signed
+          path: OpenHogwarts-unity-signed.ipa
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Unity IPA to GitHub Release
+    needs: [validate, build-unity-ipa]
+    if: always() && needs.validate.result == 'success' && needs.build-unity-ipa.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: openhogwarts-ios-${{ github.run_number }}
+          TARGET: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          files=()
+          while IFS= read -r -d '' f; do files+=("$f"); done < <(find artifacts -type f -name 'OpenHogwarts-unity-*.ipa' -print0)
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::No Unity IPA artifacts found"; exit 1; }
+          gh release create "$TAG" "${files[@]}" \
+            --target "$TARGET" \
+            --title "OpenHogwarts Unity IPA (build ${{ github.run_number }})" \
+            --notes "Built by Unity Editor from commit ${{ github.sha }}. Contains UnityFramework.framework. Unsigned is sideload-ready; signed requires Apple secrets." \
+            || gh release upload "$TAG" "${files[@]}" --clobber
